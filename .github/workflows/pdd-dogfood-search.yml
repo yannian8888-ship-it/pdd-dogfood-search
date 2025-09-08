@@ -1,0 +1,393 @@
+name: pdd-dogfood-search
+
+on:
+  workflow_dispatch:
+    inputs:
+      keyword:
+        description: '搜索关键词'
+        default: '宠物狗粮'
+        required: false
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: |
+          npm init -y
+          npm install playwright@1.46.0
+          npx playwright install --with-deps chromium
+
+      - name: Search PDD for dog food
+        env:
+          KEYWORD: ${{ github.event.inputs.keyword || '宠物狗粮' }}
+        run: |
+          cat > pdd-search.js << 'SCRIPT'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const path = require('path');
+
+          async function searchPDD() {
+            const keyword = process.env.KEYWORD;
+            console.log(`搜索关键词: ${keyword}`);
+            
+            const browser = await chromium.launch({
+              headless: true,
+              args: ['--no-sandbox', '--disable-dev-shm-usage']
+            });
+
+            try {
+              const context = await browser.newContext({
+                locale: 'zh-CN',
+                timezoneId: 'Asia/Shanghai',
+                userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                viewport: { width: 1920, height: 1080 }
+              });
+
+              const page = await context.newPage();
+              
+              // 反检测
+              await page.addInitScript(() => {
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                window.chrome = { runtime: {} };
+              });
+
+              // 创建目录
+              const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+              ['data', 'screenshots', 'debug'].forEach(dir => {
+                if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+              });
+
+              console.log('步骤1: 访问拼多多主页');
+              await page.goto('https://www.pinduoduo.com', {
+                waitUntil: 'domcontentloaded',
+                timeout: 30000
+              });
+              await page.waitForTimeout(3000);
+              
+              // 截图1：主页
+              await page.screenshot({ 
+                path: `debug/1_homepage_${timestamp}.png`, 
+                fullPage: false 
+              });
+
+              // 查找搜索框并输入
+              console.log('步骤2: 查找搜索框');
+              const searchSelectors = [
+                'input[type="search"]',
+                'input[placeholder*="搜索"]',
+                'input.search-input',
+                '#search-input',
+                '.search-bar input',
+                'input[class*="search"]'
+              ];
+
+              let searchInput = null;
+              for (const selector of searchSelectors) {
+                searchInput = await page.$(selector);
+                if (searchInput) {
+                  console.log(`找到搜索框: ${selector}`);
+                  break;
+                }
+              }
+
+              if (!searchInput) {
+                console.log('未找到搜索框，尝试直接访问搜索URL');
+                
+                // 直接访问搜索结果页
+                const searchUrl = `https://mobile.yangkeduo.com/search_result.html?search_key=${encodeURIComponent(keyword)}`;
+                console.log('访问搜索URL:', searchUrl);
+                
+                await page.goto(searchUrl, {
+                  waitUntil: 'networkidle',
+                  timeout: 60000
+                });
+              } else {
+                // 输入搜索词
+                console.log('步骤3: 输入搜索词');
+                await searchInput.click();
+                await searchInput.fill(keyword);
+                await page.waitForTimeout(1000);
+                
+                // 截图2：输入搜索词后
+                await page.screenshot({ 
+                  path: `debug/2_search_input_${timestamp}.png`, 
+                  fullPage: false 
+                });
+
+                // 按回车搜索
+                console.log('步骤4: 执行搜索');
+                await page.keyboard.press('Enter');
+                
+                // 等待页面跳转
+                await page.waitForLoadState('networkidle');
+              }
+
+              // 等待搜索结果加载
+              console.log('步骤5: 等待搜索结果');
+              await page.waitForTimeout(5000);
+
+              // 截图3：搜索结果页
+              await page.screenshot({ 
+                path: `debug/3_search_results_${timestamp}.png`, 
+                fullPage: true 
+              });
+
+              // 检查当前URL
+              const currentUrl = page.url();
+              console.log('当前页面URL:', currentUrl);
+
+              // 检查是否真的在搜索结果页
+              const pageTitle = await page.title();
+              const pageContent = await page.content();
+              console.log('页面标题:', pageTitle);
+              console.log('页面包含关键词:', pageContent.includes(keyword));
+
+              // 滚动加载更多商品
+              console.log('步骤6: 滚动加载商品');
+              for (let i = 0; i < 5; i++) {
+                await page.evaluate(() => window.scrollBy(0, 1000));
+                await page.waitForTimeout(2000);
+              }
+
+              // 查找商品
+              console.log('步骤7: 查找商品元素');
+              
+              // 移动端选择器
+              const mobileSelectors = [
+                '.goods-list-item',
+                '.goods-item',
+                '[class*="goods-item"]',
+                '.search-result-list-item',
+                'div[data-goods-id]'
+              ];
+
+              // PC端选择器
+              const pcSelectors = [
+                '.goods-item',
+                '.J_goods_item',
+                '.goods-list .item',
+                '[class*="product-item"]'
+              ];
+
+              let products = [];
+              let usedSelector = '';
+
+              // 先尝试移动端选择器
+              for (const selector of mobileSelectors) {
+                products = await page.$$(selector);
+                if (products.length > 0) {
+                  usedSelector = selector;
+                  console.log(`[移动端] 使用选择器 ${selector} 找到 ${products.length} 个商品`);
+                  break;
+                }
+              }
+
+              // 如果没找到，尝试PC端选择器
+              if (products.length === 0) {
+                for (const selector of pcSelectors) {
+                  products = await page.$$(selector);
+                  if (products.length > 0) {
+                    usedSelector = selector;
+                    console.log(`[PC端] 使用选择器 ${selector} 找到 ${products.length} 个商品`);
+                    break;
+                  }
+                }
+              }
+
+              console.log(`总共找到 ${products.length} 个商品`);
+
+              // 提取商品数据
+              const results = [];
+              for (let i = 0; i < Math.min(products.length, 100); i++) {
+                try {
+                  const product = products[i];
+                  
+                  // 确保元素在视图中
+                  await product.scrollIntoViewIfNeeded();
+                  
+                  const data = await product.evaluate(el => {
+                    // 通用提取函数
+                    const getText = (selectors) => {
+                      if (typeof selectors === 'string') selectors = [selectors];
+                      for (const sel of selectors) {
+                        const elem = el.querySelector(sel);
+                        if (elem) return elem.textContent.trim();
+                      }
+                      return '';
+                    };
+
+                    // 提取标题
+                    const title = getText([
+                      '.goods-name',
+                      '.goods-title',
+                      '.product-title',
+                      '[class*="title"]',
+                      '.item-title',
+                      'p'
+                    ]);
+
+                    // 提取价格
+                    const priceText = getText([
+                      '.price',
+                      '.goods-price',
+                      '[class*="price"]',
+                      '.red',
+                      'span.price'
+                    ]);
+
+                    // 提取销量
+                    const salesText = getText([
+                      '.sales-tip',
+                      '.goods-sales',
+                      '[class*="sales"]',
+                      '.sold-quantity',
+                      '[class*="sold"]'
+                    ]);
+
+                    // 提取店铺名
+                    const shop = getText([
+                      '.shop-name',
+                      '.goods-shop',
+                      '[class*="shop"]',
+                      '.mall-name'
+                    ]);
+
+                    // 提取图片
+                    const img = el.querySelector('img')?.src || '';
+
+                    return {
+                      title,
+                      priceText,
+                      salesText,
+                      shop,
+                      img
+                    };
+                  });
+
+                  // 解析价格
+                  let price = 0;
+                  const priceMatch = data.priceText.match(/[\d.]+/);
+                  if (priceMatch) {
+                    price = parseFloat(priceMatch[0]);
+                  }
+
+                  // 解析销量
+                  let sales = 0;
+                  let salesDisplay = data.salesText;
+                  if (data.salesText) {
+                    // 处理 "已拼10万+件" 这种格式
+                    const salesMatch = data.salesText.match(/已拼([\d.]+)([万+]?)件?/);
+                    if (salesMatch) {
+                      sales = parseFloat(salesMatch[1]);
+                      if (salesMatch[2] === '万') {
+                        sales *= 10000;
+                      } else if (salesMatch[2] === '+') {
+                        sales = Math.max(sales * 10000, 100000);
+                      }
+                    } else {
+                      // 处理其他格式
+                      const numMatch = data.salesText.match(/([\d.]+)([万+]?)/);
+                      if (numMatch) {
+                        sales = parseFloat(numMatch[1]);
+                        if (numMatch[2] === '万') sales *= 10000;
+                      }
+                    }
+                  }
+
+                  // 只保存包含关键词的商品
+                  if (data.title && (data.title.includes('狗') || data.title.includes('犬') || data.title.includes('dog'))) {
+                    results.push({
+                      rank: results.length + 1,
+                      title: data.title,
+                      price: price,
+                      priceText: data.priceText,
+                      sales: sales,
+                      salesDisplay: salesDisplay,
+                      shop: data.shop,
+                      img: data.img
+                    });
+                  }
+                } catch (e) {
+                  console.error(`提取第${i+1}个商品失败:`, e.message);
+                }
+              }
+
+              console.log(`成功提取 ${results.length} 个狗粮相关商品`);
+
+              // 按销量排序
+              results.sort((a, b) => b.sales - a.sales);
+
+              // 重新编号
+              results.forEach((item, index) => {
+                item.rank = index + 1;
+              });
+
+              // 生成报告
+              const report = {
+                keyword: keyword,
+                searchUrl: currentUrl,
+                searchTime: new Date().toISOString(),
+                totalProducts: results.length,
+                products: results
+              };
+
+              // 保存JSON
+              fs.writeFileSync(`data/pdd_${keyword}_${timestamp}.json`, JSON.stringify(report, null, 2));
+
+              // 生成Markdown报告
+              let markdown = `# 拼多多"${keyword}"销量排行榜\n\n`;
+              markdown += `搜索时间: ${new Date().toLocaleString('zh-CN')}\n`;
+              markdown += `搜索URL: ${currentUrl}\n`;
+              markdown += `找到相关商品: ${results.length} 个\n\n`;
+              
+              markdown += `## TOP 30 销量排行\n\n`;
+              markdown += `| 排名 | 商品名称 | 价格(元) | 销量 | 店铺 |\n`;
+              markdown += `|------|----------|----------|------|------|\n`;
+              
+              results.slice(0, 30).forEach(item => {
+                const title = item.title.length > 40 ? item.title.substring(0, 40) + '...' : item.title;
+                const shop = item.shop || '未知店铺';
+                const salesText = item.salesDisplay || `${item.sales}件`;
+                markdown += `| ${item.rank} | ${title} | ¥${item.price} | ${salesText} | ${shop} |\n`;
+              });
+
+              // 价格分析
+              const validPrices = results.filter(r => r.price > 0).map(r => r.price);
+              if (validPrices.length > 0) {
+                const avgPrice = validPrices.reduce((a, b) => a + b, 0) / validPrices.length;
+                const minPrice = Math.min(...validPrices);
+                const maxPrice = Math.max(...validPrices);
+
+                markdown += `\n## 价格分析\n\n`;
+                markdown += `- 平均价格: ¥${avgPrice.toFixed(2)}\n`;
+                markdown += `- 最低价格: ¥${minPrice}\n`;
+                markdown += `- 最高价格: ¥${maxPrice}\n`;
+
+                // 价格区间分布
+                const priceRanges = {
+                  '0-50': results.filter(r => r.price > 0 && r.price <= 50).length,
+                  '50-100': results.filter(r => r.price > 50 && r.price <= 100).length,
+                  '100-200': results.filter(r => r.price > 100 && r.price <= 200).length,
+                  '200-500': results.filter(r => r.price > 200 && r.price <= 500).length,
+                  '500+': results.filter(r => r.price > 500).length
+                };
+
+                markdown += `\n### 价格区间分布\n\n`;
+                Object.entries(priceRanges).forEach(([range, count]) => {
+                  const percent = results.length > 0 ? (count/results.length*100).toFixed(1) : 0;
+                  markdown += `- ¥${range}: ${count}个商品 (${percent}%)\n`;
+                });
+              }
+
+              // 保存Markdown
+              fs.writeFileSync(`data/pdd_${keyword}_report_${timestamp}.md`, markdown);
+
+              // 最终截图
+              await page.screenshot({ 
+                path: `screenshots/pdd_final_${
